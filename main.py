@@ -22,13 +22,10 @@ DEFAULT_VES_RATE = float(os.getenv("DEFAULT_VES_RATE", "52.50"))
 MODEL_NAME = "gemini-3.5-flash-lite"
 BCV_API_URL = "https://ve.dolarapi.com/v1/dolares/oficial"
 
-# Caché diario en memoria para no consultar la API en cada mensaje
 _bcv_cache = {"fecha": None, "tasa": DEFAULT_VES_RATE}
 
-# Cliente Gemini
 ai = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-# Conexión a Google Sheets (lee desde variable JSON o archivo local)
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 creds_env = os.getenv("GOOGLE_CREDS_JSON", "").strip()
 if creds_env.startswith("{"):
@@ -71,6 +68,102 @@ Usa EXACTAMENTE los totales ya calculados abajo (no vuelvas a sumar ni cambies l
 
 Tono: analítico, objetivo, elegante y motivador. Usa viñetas cortas.
 """
+
+
+@app.get("/")
+async def health():
+    return {"status": "Balanz activo"}
+
+
+@app.get("/webhook")
+async def verify_webhook(request: Request):
+    params = request.query_params
+    if params.get("hub.verify_token") == VERIFY_TOKEN:
+        return Response(content=params.get("hub.challenge"), media_type="text/plain")
+    return Response(status_code=403)
+
+
+@app.post("/webhook")
+async def receive_webhook(request: Request):
+    data = await request.json()
+    try:
+        msg = data["entry"][0]["changes"][0]["value"]["messages"][0]
+        sender = msg["from"]
+        msg_type = msg["type"]
+    except (KeyError, IndexError):
+        return {"status": "ignored"}
+
+    if msg_type == "text":
+        raw_text = msg["text"]["body"].strip()
+        cmd = raw_text.lower().lstrip("/").strip()
+
+        if cmd in ["diario", "semanal", "mensual"]:
+            update_user_frequency(sender, cmd)
+            await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{cmd}*.")
+            return {"status": "ok"}
+
+        if cmd in ["tasa", "bcv", "dolar", "dólar"]:
+            tasa_actual = await get_bcv_rate(force_refresh=True)
+            await send_whatsapp(sender, f"Tasa oficial BCV del día ({date.today()}): *{tasa_actual:.2f} Bs/USD*")
+            return {"status": "ok"}
+
+        if cmd in ["balance", "reporte", "resumen"]:
+            reporte = build_report(sender, "semanal")
+            await send_whatsapp(sender, reporte)
+            return {"status": "ok"}
+
+        if cmd in ["borrar", "eliminar", "deshacer", "anular"]:
+            mensaje = delete_last_transaction(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        if cmd.startswith(("resetear", "reiniciar", "reset")):
+            partes = cmd.split()
+            alcance = partes[1] if len(partes) > 1 else "todo"
+            mensaje = reset_transactions(sender, alcance)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
+
+    elif msg_type in ["image", "document"]:
+        media_id = msg[msg_type]["id"]
+        file_bytes, mime_type = await download_whatsapp_media(media_id)
+        contents = [
+            EXTRACT_PROMPT,
+            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+        ]
+    else:
+        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o escribe tu movimiento.")
+        return {"status": "ok"}
+
+    resp = ai.models.generate_content(model=MODEL_NAME, contents=contents)
+    raw = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
+    tx = json.loads(raw)
+
+    tipo = str(tx["tipo"]).strip().lower()
+    monto = float(tx["monto"])
+    moneda = str(tx["moneda"]).strip().upper()
+    tasa = await get_bcv_rate() if moneda == "VES" else 1.0
+    monto_usd = round(monto / tasa, 2) if moneda == "VES" else round(monto, 2)
+    fecha_tx = str(date.today())
+    tx_id = f"tx_{fecha_tx.replace('-', '')}_{len(ws_tx.get_all_values())}"
+
+    ws_tx.append_row([
+        tx_id, fecha_tx, sender, tipo, monto, moneda, tasa,
+        monto_usd, tx["categoria"], tx["concepto"], tx["metodo_pago"], tx["confianza"]
+    ])
+
+    signo = "+" if tipo == "ingreso" else "-"
+    nota_tasa = f" · Tasa BCV: {tasa:.2f}" if moneda == "VES" else ""
+    await send_whatsapp(
+        sender,
+        f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda}{nota_tasa})\n"
+        f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
+        f"Método: {tx['metodo_pago']}\n"
+        f"_Si te equivocaste, escribe *borrar*._"
+    )
+    return {"status": "ok"}
 
 
 async def get_bcv_rate(force_refresh: bool = False) -> float:
@@ -136,7 +229,7 @@ def update_user_frequency(phone: str, freq: str):
 
 
 def delete_last_transaction(phone: str) -> str:
-    rows = ws_tx.get_all_records()
+    rows = ws_tx.get_all_records(value_render_option="UNFORMATTED_VALUE")
     for idx in range(len(rows) - 1, -1, -1):
         row = rows[idx]
         if str(row.get("telefono", "")) == phone:
@@ -191,7 +284,10 @@ def to_float(value) -> float:
         return float(value)
     s = str(value).replace("$", "").replace("USD", "").strip()
     if "," in s and "." in s:
-        s = s.replace(".", "").replace(",", ".")
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
     elif "," in s:
         s = s.replace(",", ".")
     try:
@@ -209,7 +305,7 @@ def build_report(phone: str, periodo: str) -> str:
     else:
         desde = hoy - timedelta(days=30)
 
-    rows = ws_tx.get_all_records()
+    rows = ws_tx.get_all_records(value_render_option="UNFORMATTED_VALUE")
     filtradas = [
         r for r in rows
         if str(r.get("telefono", "")) == phone and str(r.get("fecha", "")) >= str(desde)
@@ -248,97 +344,3 @@ def build_report(phone: str, periodo: str) -> str:
         contents=[prompt, f"Totales verificados (USD):\n{json.dumps(resumen_exacto, ensure_ascii=False)}"],
     )
     return resp.text
-
-
-@app.get("/webhook")
-async def verify_webhook(request: Request):
-    params = request.query_params
-    if params.get("hub.verify_token") == VERIFY_TOKEN:
-        return Response(content=params.get("hub.challenge"), media_type="text/plain")
-    return Response(status_code=403)
-
-
-@app.post("/webhook")
-async def receive_webhook(request: Request):
-    data = await request.json()
-    try:
-        msg = data["entry"][0]["changes"][0]["value"]["messages"][0]
-        sender = msg["from"]
-        msg_type = msg["type"]
-    except (KeyError, IndexError):
-        return {"status": "ignored"}
-
-    # Comandos naturales (sin necesidad de "/")
-    if msg_type == "text":
-        raw_text = msg["text"]["body"].strip()
-        cmd = raw_text.lower().lstrip("/").strip()
-
-        if cmd in ["diario", "semanal", "mensual"]:
-            update_user_frequency(sender, cmd)
-            await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{cmd}*.")
-            return {"status": "ok"}
-
-        if cmd in ["tasa", "bcv", "dolar", "dólar"]:
-            tasa_actual = await get_bcv_rate(force_refresh=True)
-            await send_whatsapp(sender, f"Tasa oficial BCV del día ({date.today()}): *{tasa_actual:.2f} Bs/USD*")
-            return {"status": "ok"}
-
-        if cmd in ["balance", "reporte", "resumen"]:
-            reporte = build_report(sender, "semanal")
-            await send_whatsapp(sender, reporte)
-            return {"status": "ok"}
-
-        if cmd in ["borrar", "eliminar", "deshacer", "anular"]:
-            mensaje = delete_last_transaction(sender)
-            await send_whatsapp(sender, mensaje)
-            return {"status": "ok"}
-
-        if cmd.startswith(("resetear", "reiniciar", "reset")):
-            partes = cmd.split()
-            alcance = partes[1] if len(partes) > 1 else "todo"
-            mensaje = reset_transactions(sender, alcance)
-            await send_whatsapp(sender, mensaje)
-            return {"status": "ok"}
-
-        contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
-
-    # Capturas de pago o facturas en imagen/PDF
-    elif msg_type in ["image", "document"]:
-        media_id = msg[msg_type]["id"]
-        file_bytes, mime_type = await download_whatsapp_media(media_id)
-        contents = [
-            EXTRACT_PROMPT,
-            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-        ]
-    else:
-        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o escribe tu movimiento.")
-        return {"status": "ok"}
-
-    # Extraer con Gemini
-    resp = ai.models.generate_content(model=MODEL_NAME, contents=contents)
-    raw = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
-    tx = json.loads(raw)
-
-    tipo = str(tx["tipo"]).strip().lower()
-    monto = float(tx["monto"])
-    moneda = str(tx["moneda"]).strip().upper()
-    tasa = await get_bcv_rate() if moneda == "VES" else 1.0
-    monto_usd = round(monto / tasa, 2) if moneda == "VES" else round(monto, 2)
-    fecha_tx = str(date.today())
-    tx_id = f"tx_{fecha_tx.replace('-', '')}_{len(ws_tx.get_all_values())}"
-
-    ws_tx.append_row([
-        tx_id, fecha_tx, sender, tipo, monto, moneda, tasa,
-        monto_usd, tx["categoria"], tx["concepto"], tx["metodo_pago"], tx["confianza"]
-    ])
-
-    signo = "+" if tipo == "ingreso" else "-"
-    nota_tasa = f" · Tasa BCV: {tasa:.2f}" if moneda == "VES" else ""
-    await send_whatsapp(
-        sender,
-        f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda}{nota_tasa})\n"
-        f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
-        f"Método: {tx['metodo_pago']}\n"
-        f"_Si te equivocaste, escribe *borrar*._"
-    )
-    return {"status": "ok"}
