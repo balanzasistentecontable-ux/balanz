@@ -112,7 +112,7 @@ def build_report(phone: str, periodo: str) -> str:
     resumen = json.dumps(filtradas, ensure_ascii=False)
     prompt = HARVARD_PROMPT.format(periodo=f"{periodo} ({desde} a {hoy})")
     resp = ai.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[prompt, f"Transacciones en USD equivalente:\n{resumen}"],
     )
     return resp.text
@@ -163,7 +163,7 @@ async def receive_webhook(request: Request):
         return {"status": "ok"}
 
     # Extraer con Gemini
-    resp = ai.models.generate_content(model="gemini-2.5-flash", contents=contents)
+    resp = ai.models.generate_content(model="gemini-3.5-flash-lite", contents=contents)
     raw = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
     tx = json.loads(raw)
 
