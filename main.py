@@ -78,6 +78,31 @@ Usa EXACTAMENTE los totales ya calculados abajo (no vuelvas a sumar ni cambies l
 Tono: analítico, objetivo, elegante y motivador. Usa viñetas cortas.
 """
 
+BIENVENIDA_TEXTO = (
+    "👋 *¡Bienvenido a Balanz!*\n"
+    "Tu asistente financiero y asesor personal en WhatsApp.\n\n"
+    "📸 *¿Cómo registrar movimientos?*\n"
+    "Envíame cualquiera de estas opciones (sin comandos):\n"
+    "• Una *captura de pago* (Pago Móvil, Zelle, Binance, transferencia)\n"
+    "• Una *factura en foto o PDF*\n"
+    "• Una *nota de voz* (ej. _\"gasté 12 dólares en gasolina\"_)\n"
+    "• Un *texto libre* (ej. _\"me pagaron 300.000 Bs de honorarios\"_)\n\n"
+    "📊 *Reportes y frecuencia*\n"
+    "• *balance* — Recibe tu balance exacto y análisis estilo Harvard\n"
+    "• *diario* / *semanal* / *mensual* — Elige cada cuánto recibir tu reporte automático\n\n"
+    "💱 *Tasa oficial BCV*\n"
+    "• *tasa* (o *bcv*) — Consulta la tasa oficial del día (se actualiza sola)\n\n"
+    "🎯 *Presupuestos y alertas*\n"
+    "• *limite Alimentación 200* — Fija un tope mensual; te aviso al llegar al 80% y 100%\n\n"
+    "⏰ *Recordatorios de deudas y cobros*\n"
+    "• *recordar Juan me debe 40* — Guarda un pendiente\n"
+    "• *recordatorios* — Mira tus deudas y cobros pendientes\n\n"
+    "🧹 *Correcciones*\n"
+    "• *borrar* — Elimina tu último registro\n"
+    "• *resetear dia* / *semana* / *mes* / *todo* — Reinicia un período a $0.00\n\n"
+    "_Para empezar, mándame tu primer gasto, ingreso o captura de pago._"
+)
+
 
 @app.get("/")
 async def health():
@@ -134,6 +159,10 @@ async def receive_webhook(request: Request):
     if msg_type == "text":
         raw_text = msg["text"]["body"].strip()
         cmd = raw_text.lower().lstrip("/").strip()
+
+        if cmd in ["hola", "hi", "buenas", "inicio", "ayuda", "menu", "menú"]:
+            await send_whatsapp(sender, BIENVENIDA_TEXTO)
+            return {"status": "ok"}
 
         if cmd in ["diario", "semanal", "mensual"]:
             update_user_frequency(sender, cmd)
