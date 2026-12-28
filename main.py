@@ -3,6 +3,7 @@ import json
 import httpx
 import gspread
 from datetime import date, timedelta
+from collections import defaultdict
 from fastapi import FastAPI, Request, Response
 from google import genai
 from google.genai import types
@@ -18,17 +19,19 @@ WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
 SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
 DEFAULT_VES_RATE = float(os.getenv("DEFAULT_VES_RATE", "52.50"))
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 # Cliente Gemini
 ai = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-# Conexión a Google Sheets
+# Conexión a Google Sheets (lee desde variable JSON o archivo local)
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 creds_env = os.getenv("GOOGLE_CREDS_JSON", "").strip()
 if creds_env.startswith("{"):
     creds = Credentials.from_service_account_info(json.loads(creds_env), scopes=SCOPES)
 else:
     creds = Credentials.from_service_account_file(creds_env or "credentials.json", scopes=SCOPES)
+
 gc = gspread.authorize(creds)
 sheet = gc.open_by_key(SHEET_ID)
 ws_tx = sheet.worksheet("Transacciones")
@@ -50,11 +53,13 @@ Eres un extractor de datos financieros. Analiza el texto o imagen de un comproba
 
 HARVARD_PROMPT = """
 Actúa como un asesor financiero personal y profesor de finanzas de Harvard Business School.
-Con base en los datos del período ({periodo}), redacta un reporte ejecutivo para WhatsApp (conciso, directo y legible en el móvil):
-1. Balance Neto: Ingresos, egresos, flujo neto y tasa de ahorro (%).
-2. Diagnóstico de Asignación: Top 3 categorías de gasto vs regla 50/30/20.
-3. Fugas de Capital: Gastos hormiga o desviaciones inusuales.
+Usa EXACTAMENTE los totales ya calculados abajo (no vuelvas a sumar ni cambies las cifras) para redactar un reporte ejecutivo para WhatsApp (conciso, directo y legible en el móvil) del período {periodo}:
+
+1. Balance Neto: Presenta exactamente Total Ingresos, Total Egresos, Flujo Neto y Tasa de Ahorro (%).
+2. Diagnóstico de Asignación: Analiza las principales categorías de gasto frente a la regla 50/30/20.
+3. Fugas de Capital: Identifica gastos hormiga o categorías que se puedan optimizar.
 4. Recomendación Accionable: Una sola decisión estratégica concreta para el próximo período.
+
 Tono: analítico, objetivo, elegante y motivador. Usa viñetas cortas.
 """
 
@@ -92,6 +97,38 @@ def update_user_frequency(phone: str, freq: str):
     ws_users.append_row([phone, "", freq, "20:00", str(date.today())])
 
 
+def delete_last_transaction(phone: str) -> str:
+    rows = ws_tx.get_all_records()
+    for idx in range(len(rows) - 1, -1, -1):
+        row = rows[idx]
+        if str(row.get("telefono", "")) == phone:
+            sheet_row = idx + 2  # +1 por encabezado, +1 por índice base 1
+            ws_tx.delete_rows(sheet_row)
+            tipo = row.get("tipo", "")
+            monto_usd = float(row.get("monto_usd", 0) or 0)
+            concepto = row.get("concepto", "")
+            categoria = row.get("categoria", "")
+            signo = "+" if str(tipo).lower() == "ingreso" else "-"
+            return f"Eliminé tu último registro: *{signo}${monto_usd:.2f} USD* ({concepto} · {categoria})."
+    return "No tienes registros recientes para eliminar."
+
+
+def to_float(value) -> float:
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).replace("$", "").replace("USD", "").strip()
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
 def build_report(phone: str, periodo: str) -> str:
     hoy = date.today()
     if periodo == "diario":
@@ -104,16 +141,41 @@ def build_report(phone: str, periodo: str) -> str:
     rows = ws_tx.get_all_records()
     filtradas = [
         r for r in rows
-        if str(r["telefono"]) == phone and r["fecha"] >= str(desde)
+        if str(r.get("telefono", "")) == phone and str(r.get("fecha", "")) >= str(desde)
     ]
     if not filtradas:
         return f"No tienes movimientos registrados para tu balance {periodo} ({desde} a {hoy})."
 
-    resumen = json.dumps(filtradas, ensure_ascii=False)
+    # Cálculo exacto en Python
+    total_ingresos = 0.0
+    total_egresos = 0.0
+    gastos_por_categoria = defaultdict(float)
+
+    for r in filtradas:
+        tipo = str(r.get("tipo", "")).strip().lower()
+        monto_usd = to_float(r.get("monto_usd"))
+        if tipo == "ingreso":
+            total_ingresos += monto_usd
+        else:
+            total_egresos += monto_usd
+            gastos_por_categoria[str(r.get("categoria", "Otros"))] += monto_usd
+
+    flujo_neto = total_ingresos - total_egresos
+    tasa_ahorro = (flujo_neto / total_ingresos * 100) if total_ingresos > 0 else 0.0
+
+    resumen_exacto = {
+        "total_ingresos_usd": round(total_ingresos, 2),
+        "total_egresos_usd": round(total_egresos, 2),
+        "flujo_neto_usd": round(flujo_neto, 2),
+        "tasa_ahorro_porcentaje": round(tasa_ahorro, 1),
+        "gastos_por_categoria_usd": {k: round(v, 2) for k, v in sorted(gastos_por_categoria.items(), key=lambda x: x[1], reverse=True)},
+        "cantidad_movimientos": len(filtradas),
+    }
+
     prompt = HARVARD_PROMPT.format(periodo=f"{periodo} ({desde} a {hoy})")
     resp = ai.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=[prompt, f"Transacciones en USD equivalente:\n{resumen}"],
+        model=MODEL_NAME,
+        contents=[prompt, f"Totales verificados (USD):\n{json.dumps(resumen_exacto, ensure_ascii=False)}"],
     )
     return resp.text
 
@@ -136,19 +198,27 @@ async def receive_webhook(request: Request):
     except (KeyError, IndexError):
         return {"status": "ignored"}
 
-    # Comandos de texto
+    # Comandos naturales (sin necesidad de "/")
     if msg_type == "text":
-        text = msg["text"]["body"].strip().lower()
-        if text in ["/diario", "/semanal", "/mensual"]:
-            freq = text.replace("/", "")
-            update_user_frequency(sender, freq)
-            await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{freq}*.")
+        raw_text = msg["text"]["body"].strip()
+        cmd = raw_text.lower().lstrip("/").strip()
+
+        if cmd in ["diario", "semanal", "mensual"]:
+            update_user_frequency(sender, cmd)
+            await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{cmd}*.")
             return {"status": "ok"}
-        if text in ["/balance", "/reporte"]:
+
+        if cmd in ["balance", "reporte", "resumen"]:
             reporte = build_report(sender, "semanal")
             await send_whatsapp(sender, reporte)
             return {"status": "ok"}
-        contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {msg['text']['body']}"]
+
+        if cmd in ["borrar", "eliminar", "deshacer", "anular"]:
+            mensaje = delete_last_transaction(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
 
     # Capturas de pago o facturas en imagen/PDF
     elif msg_type in ["image", "document"]:
@@ -159,30 +229,32 @@ async def receive_webhook(request: Request):
             types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
         ]
     else:
-        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o un texto con el monto y concepto.")
+        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o escribe tu movimiento.")
         return {"status": "ok"}
 
     # Extraer con Gemini
-    resp = ai.models.generate_content(model="gemini-3.5-flash-lite", contents=contents)
+    resp = ai.models.generate_content(model=MODEL_NAME, contents=contents)
     raw = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
     tx = json.loads(raw)
 
+    tipo = str(tx["tipo"]).strip().lower()
     monto = float(tx["monto"])
-    moneda = tx["moneda"]
+    moneda = str(tx["moneda"]).strip().upper()
     tasa = DEFAULT_VES_RATE if moneda == "VES" else 1.0
-    monto_usd = round(monto / tasa, 2) if moneda == "VES" else monto
+    monto_usd = round(monto / tasa, 2) if moneda == "VES" else round(monto, 2)
     tx_id = f"tx_{tx['fecha'].replace('-', '')}_{len(ws_tx.get_all_values())}"
 
     ws_tx.append_row([
-        tx_id, tx["fecha"], sender, tx["tipo"], monto, moneda, tasa,
+        tx_id, tx["fecha"], sender, tipo, monto, moneda, tasa,
         monto_usd, tx["categoria"], tx["concepto"], tx["metodo_pago"], tx["confianza"]
     ])
 
-    signo = "+" if tx["tipo"] == "ingreso" else "-"
+    signo = "+" if tipo == "ingreso" else "-"
     await send_whatsapp(
         sender,
         f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda})\n"
         f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
-        f"Método: {tx['metodo_pago']}"
+        f"Método: {tx['metodo_pago']}\n"
+        f"_Si te equivocaste, escribe *borrar*._"
     )
     return {"status": "ok"}
