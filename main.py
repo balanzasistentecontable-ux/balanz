@@ -105,12 +105,46 @@ def delete_last_transaction(phone: str) -> str:
             sheet_row = idx + 2  # +1 por encabezado, +1 por índice base 1
             ws_tx.delete_rows(sheet_row)
             tipo = row.get("tipo", "")
-            monto_usd = float(row.get("monto_usd", 0) or 0)
+            monto_usd = to_float(row.get("monto_usd"))
             concepto = row.get("concepto", "")
             categoria = row.get("categoria", "")
             signo = "+" if str(tipo).lower() == "ingreso" else "-"
             return f"Eliminé tu último registro: *{signo}${monto_usd:.2f} USD* ({concepto} · {categoria})."
     return "No tienes registros recientes para eliminar."
+
+
+def reset_transactions(phone: str, scope: str) -> str:
+    hoy = date.today()
+    if scope in ["dia", "día", "hoy"]:
+        desde = str(hoy)
+        etiqueta = "de hoy"
+    elif scope == "semana":
+        desde = str(hoy - timedelta(days=7))
+        etiqueta = "de los últimos 7 días"
+    elif scope == "mes":
+        desde = str(hoy - timedelta(days=30))
+        etiqueta = "de los últimos 30 días"
+    else:
+        desde = None
+        etiqueta = "de todo tu historial"
+
+    rows = ws_tx.get_all_records()
+    filas_a_borrar = []
+    for idx, row in enumerate(rows):
+        if str(row.get("telefono", "")) != phone:
+            continue
+        fecha_row = str(row.get("fecha", ""))
+        if desde is None or fecha_row >= desde:
+            filas_a_borrar.append(idx + 2)  # +1 encabezado, +1 índice base 1
+
+    if not filas_a_borrar:
+        return f"No encontré movimientos {etiqueta} para resetear."
+
+    # Borrar de abajo hacia arriba para no mover los índices
+    for sheet_row in sorted(filas_a_borrar, reverse=True):
+        ws_tx.delete_rows(sheet_row)
+
+    return f"Listo. Eliminé *{len(filas_a_borrar)}* registro(s) {etiqueta}. Tu balance quedó en *$0.00* para ese período."
 
 
 def to_float(value) -> float:
@@ -215,6 +249,13 @@ async def receive_webhook(request: Request):
 
         if cmd in ["borrar", "eliminar", "deshacer", "anular"]:
             mensaje = delete_last_transaction(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        if cmd.startswith(("resetear", "reiniciar", "reset")):
+            partes = cmd.split()
+            alcance = partes[1] if len(partes) > 1 else "todo"
+            mensaje = reset_transactions(sender, alcance)
             await send_whatsapp(sender, mensaje)
             return {"status": "ok"}
 
