@@ -167,4 +167,178 @@ def reset_transactions(phone: str, scope: str) -> str:
         etiqueta = "de todo tu historial"
 
     rows = ws_tx.get_all_records()
-    filas
+    filas_a_borrar = []
+    for idx, row in enumerate(rows):
+        if str(row.get("telefono", "")) != phone:
+            continue
+        fecha_row = str(row.get("fecha", ""))
+        if desde is None or fecha_row >= desde:
+            filas_a_borrar.append(idx + 2)
+
+    if not filas_a_borrar:
+        return f"No encontré movimientos {etiqueta} para resetear."
+
+    for sheet_row in sorted(filas_a_borrar, reverse=True):
+        ws_tx.delete_rows(sheet_row)
+
+    return f"Listo. Eliminé *{len(filas_a_borrar)}* registro(s) {etiqueta}. Tu balance quedó en *$0.00* para ese período."
+
+
+def to_float(value) -> float:
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).replace("$", "").replace("USD", "").strip()
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def build_report(phone: str, periodo: str) -> str:
+    hoy = date.today()
+    if periodo == "diario":
+        desde = hoy
+    elif periodo == "semanal":
+        desde = hoy - timedelta(days=7)
+    else:
+        desde = hoy - timedelta(days=30)
+
+    rows = ws_tx.get_all_records()
+    filtradas = [
+        r for r in rows
+        if str(r.get("telefono", "")) == phone and str(r.get("fecha", "")) >= str(desde)
+    ]
+    if not filtradas:
+        return f"No tienes movimientos registrados para tu balance {periodo} ({desde} a {hoy})."
+
+    total_ingresos = 0.0
+    total_egresos = 0.0
+    gastos_por_categoria = defaultdict(float)
+
+    for r in filtradas:
+        tipo = str(r.get("tipo", "")).strip().lower()
+        monto_usd = to_float(r.get("monto_usd"))
+        if tipo == "ingreso":
+            total_ingresos += monto_usd
+        else:
+            total_egresos += monto_usd
+            gastos_por_categoria[str(r.get("categoria", "Otros"))] += monto_usd
+
+    flujo_neto = total_ingresos - total_egresos
+    tasa_ahorro = (flujo_neto / total_ingresos * 100) if total_ingresos > 0 else 0.0
+
+    resumen_exacto = {
+        "total_ingresos_usd": round(total_ingresos, 2),
+        "total_egresos_usd": round(total_egresos, 2),
+        "flujo_neto_usd": round(flujo_neto, 2),
+        "tasa_ahorro_porcentaje": round(tasa_ahorro, 1),
+        "gastos_por_categoria_usd": {k: round(v, 2) for k, v in sorted(gastos_por_categoria.items(), key=lambda x: x[1], reverse=True)},
+        "cantidad_movimientos": len(filtradas),
+    }
+
+    prompt = HARVARD_PROMPT.format(periodo=f"{periodo} ({desde} a {hoy})")
+    resp = ai.models.generate_content(
+        model=MODEL_NAME,
+        contents=[prompt, f"Totales verificados (USD):\n{json.dumps(resumen_exacto, ensure_ascii=False)}"],
+    )
+    return resp.text
+
+
+@app.get("/webhook")
+async def verify_webhook(request: Request):
+    params = request.query_params
+    if params.get("hub.verify_token") == VERIFY_TOKEN:
+        return Response(content=params.get("hub.challenge"), media_type="text/plain")
+    return Response(status_code=403)
+
+
+@app.post("/webhook")
+async def receive_webhook(request: Request):
+    data = await request.json()
+    try:
+        msg = data["entry"][0]["changes"][0]["value"]["messages"][0]
+        sender = msg["from"]
+        msg_type = msg["type"]
+    except (KeyError, IndexError):
+        return {"status": "ignored"}
+
+    # Comandos naturales (sin necesidad de "/")
+    if msg_type == "text":
+        raw_text = msg["text"]["body"].strip()
+        cmd = raw_text.lower().lstrip("/").strip()
+
+        if cmd in ["diario", "semanal", "mensual"]:
+            update_user_frequency(sender, cmd)
+            await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{cmd}*.")
+            return {"status": "ok"}
+
+        if cmd in ["tasa", "bcv", "dolar", "dólar"]:
+            tasa_actual = await get_bcv_rate(force_refresh=True)
+            await send_whatsapp(sender, f"Tasa oficial BCV del día ({date.today()}): *{tasa_actual:.2f} Bs/USD*")
+            return {"status": "ok"}
+
+        if cmd in ["balance", "reporte", "resumen"]:
+            reporte = build_report(sender, "semanal")
+            await send_whatsapp(sender, reporte)
+            return {"status": "ok"}
+
+        if cmd in ["borrar", "eliminar", "deshacer", "anular"]:
+            mensaje = delete_last_transaction(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        if cmd.startswith(("resetear", "reiniciar", "reset")):
+            partes = cmd.split()
+            alcance = partes[1] if len(partes) > 1 else "todo"
+            mensaje = reset_transactions(sender, alcance)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
+        contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
+
+    # Capturas de pago o facturas en imagen/PDF
+    elif msg_type in ["image", "document"]:
+        media_id = msg[msg_type]["id"]
+        file_bytes, mime_type = await download_whatsapp_media(media_id)
+        contents = [
+            EXTRACT_PROMPT,
+            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+        ]
+    else:
+        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o escribe tu movimiento.")
+        return {"status": "ok"}
+
+    # Extraer con Gemini
+    resp = ai.models.generate_content(model=MODEL_NAME, contents=contents)
+    raw = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
+    tx = json.loads(raw)
+
+    tipo = str(tx["tipo"]).strip().lower()
+    monto = float(tx["monto"])
+    moneda = str(tx["moneda"]).strip().upper()
+    tasa = await get_bcv_rate() if moneda == "VES" else 1.0
+    monto_usd = round(monto / tasa, 2) if moneda == "VES" else round(monto, 2)
+    fecha_tx = str(date.today())
+    tx_id = f"tx_{fecha_tx.replace('-', '')}_{len(ws_tx.get_all_values())}"
+
+    ws_tx.append_row([
+        tx_id, fecha_tx, sender, tipo, monto, moneda, tasa,
+        monto_usd, tx["categoria"], tx["concepto"], tx["metodo_pago"], tx["confianza"]
+    ])
+
+    signo = "+" if tipo == "ingreso" else "-"
+    nota_tasa = f" · Tasa BCV: {tasa:.2f}" if moneda == "VES" else ""
+    await send_whatsapp(
+        sender,
+        f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda}{nota_tasa})\n"
+        f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
+        f"Método: {tx['metodo_pago']}\n"
+        f"_Si te equivocaste, escribe *borrar*._"
+    )
+    return {"status": "ok"}
