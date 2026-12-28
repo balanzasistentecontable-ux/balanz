@@ -38,13 +38,22 @@ sheet = gc.open_by_key(SHEET_ID)
 ws_tx = sheet.worksheet("Transacciones")
 ws_users = sheet.worksheet("Usuarios")
 
-try:
-    ws_tasas = sheet.worksheet("Tasas")
-except gspread.WorksheetNotFound:
-    ws_tasas = None
+
+def get_or_create_worksheet(title: str, headers: list[str]):
+    try:
+        return sheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = sheet.add_worksheet(title=title, rows=200, cols=max(5, len(headers)))
+        ws.append_row(headers)
+        return ws
+
+
+ws_tasas = get_or_create_worksheet("Tasas", ["fecha", "ves_por_usd", "eur_por_usd"])
+ws_budgets = get_or_create_worksheet("Presupuestos", ["telefono", "categoria", "limite_usd"])
+ws_reminders = get_or_create_worksheet("Recordatorios", ["fecha", "telefono", "detalle", "estado"])
 
 EXTRACT_PROMPT = """
-Eres un extractor de datos financieros. Analiza el texto o imagen de un comprobante de pago o factura y devuelve ÚNICAMENTE un JSON válido (sin markdown):
+Eres un extractor de datos financieros. Analiza el texto, audio o imagen de un comprobante de pago o factura y devuelve ÚNICAMENTE un JSON válido (sin markdown):
 {
   "tipo": "ingreso" | "egreso",
   "monto": numero,
@@ -81,6 +90,35 @@ async def verify_webhook(request: Request):
     if params.get("hub.verify_token") == VERIFY_TOKEN:
         return Response(content=params.get("hub.challenge"), media_type="text/plain")
     return Response(status_code=403)
+
+
+@app.get("/cron/reportes")
+async def send_scheduled_reports():
+    hoy = date.today()
+    enviados = 0
+    rows = ws_users.get_all_records()
+    for idx, row in enumerate(rows, start=2):
+        phone = str(row.get("telefono", "")).strip()
+        freq = str(row.get("frecuencia", "semanal")).strip().lower()
+        ultimo = str(row.get("ultimo_reporte", "")).strip()
+        if not phone:
+            continue
+
+        toca = False
+        if freq == "diario" and ultimo < str(hoy):
+            toca = True
+        elif freq == "semanal" and (not ultimo or ultimo <= str(hoy - timedelta(days=7))):
+            toca = True
+        elif freq == "mensual" and (not ultimo or ultimo <= str(hoy - timedelta(days=30))):
+            toca = True
+
+        if toca:
+            reporte = build_report(phone, freq)
+            await send_whatsapp(phone, reporte)
+            ws_users.update_cell(idx, 5, str(hoy))
+            enviados += 1
+
+    return {"status": "ok", "reportes_enviados": enviados}
 
 
 @app.post("/webhook")
@@ -124,9 +162,35 @@ async def receive_webhook(request: Request):
             await send_whatsapp(sender, mensaje)
             return {"status": "ok"}
 
+        if cmd.startswith(("limite", "límite", "presupuesto")):
+            partes = raw_text.split()
+            if len(partes) >= 3:
+                categoria = partes[1].capitalize()
+                monto_limite = to_float(partes[2])
+                if monto_limite > 0:
+                    set_budget(sender, categoria, monto_limite)
+                    await send_whatsapp(sender, f"Listo. Límite mensual para *{categoria}* fijado en *${monto_limite:.2f} USD*. Te avisaré al llegar al 80%.")
+                    return {"status": "ok"}
+            await send_whatsapp(sender, "Usa este formato: *limite Alimentación 200*")
+            return {"status": "ok"}
+
+        if cmd.startswith(("recordar", "recordatorio")):
+            detalle = raw_text.split(" ", 1)[1].strip() if " " in raw_text else ""
+            if detalle:
+                ws_reminders.append_row([str(date.today()), sender, detalle, "pendiente"])
+                await send_whatsapp(sender, f"Anotado en tus recordatorios: *{detalle}*\n_Escribe *recordatorios* para verlos._")
+                return {"status": "ok"}
+            await send_whatsapp(sender, "Ejemplo: *recordar Juan me debe 40 el viernes*")
+            return {"status": "ok"}
+
+        if cmd in ["recordatorios", "deudas", "pendientes"]:
+            mensaje = list_reminders(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
         contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
 
-    elif msg_type in ["image", "document"]:
+    elif msg_type in ["image", "document", "audio"]:
         media_id = msg[msg_type]["id"]
         file_bytes, mime_type = await download_whatsapp_media(media_id)
         contents = [
@@ -134,7 +198,7 @@ async def receive_webhook(request: Request):
             types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
         ]
     else:
-        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF o escribe tu movimiento.")
+        await send_whatsapp(sender, "Envíame una captura de pago, factura en PDF, nota de voz o escribe tu movimiento.")
         return {"status": "ok"}
 
     resp = ai.models.generate_content(model=MODEL_NAME, contents=contents)
@@ -156,13 +220,19 @@ async def receive_webhook(request: Request):
 
     signo = "+" if tipo == "ingreso" else "-"
     nota_tasa = f" · Tasa BCV: {tasa:.2f}" if moneda == "VES" else ""
-    await send_whatsapp(
-        sender,
+    reply = (
         f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda}{nota_tasa})\n"
         f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
         f"Método: {tx['metodo_pago']}\n"
         f"_Si te equivocaste, escribe *borrar*._"
     )
+
+    if tipo == "egreso":
+        alerta = check_budget_alert(sender, str(tx["categoria"]))
+        if alerta:
+            reply += f"\n\n{alerta}"
+
+    await send_whatsapp(sender, reply)
     return {"status": "ok"}
 
 
@@ -182,17 +252,65 @@ async def get_bcv_rate(force_refresh: bool = False) -> float:
                 tasa = round(float(valor), 4)
                 _bcv_cache["fecha"] = hoy_str
                 _bcv_cache["tasa"] = tasa
-                if ws_tasas is not None:
-                    try:
-                        fechas = ws_tasas.col_values(1)
-                        if hoy_str not in fechas:
-                            ws_tasas.append_row([hoy_str, tasa, ""])
-                    except Exception:
-                        pass
+                try:
+                    fechas = ws_tasas.col_values(1)
+                    if hoy_str not in fechas:
+                        ws_tasas.append_row([hoy_str, tasa, ""])
+                except Exception:
+                    pass
     except Exception:
         pass
 
     return tasa
+
+
+def set_budget(phone: str, categoria: str, limite: float):
+    rows = ws_budgets.get_all_records(value_render_option="UNFORMATTED_VALUE")
+    for idx, row in enumerate(rows, start=2):
+        if str(row.get("telefono", "")) == phone and str(row.get("categoria", "")).lower() == categoria.lower():
+            ws_budgets.update_cell(idx, 3, limite)
+            return
+    ws_budgets.append_row([phone, categoria, limite])
+
+
+def check_budget_alert(phone: str, categoria: str) -> str:
+    budgets = ws_budgets.get_all_records(value_render_option="UNFORMATTED_VALUE")
+    limite = 0.0
+    for b in budgets:
+        if str(b.get("telefono", "")) == phone and str(b.get("categoria", "")).lower() == categoria.lower():
+            limite = to_float(b.get("limite_usd"))
+            break
+    if limite <= 0:
+        return ""
+
+    desde = str(date.today() - timedelta(days=30))
+    rows = ws_tx.get_all_records(value_render_option="UNFORMATTED_VALUE")
+    gastado = sum(
+        to_float(r.get("monto_usd"))
+        for r in rows
+        if str(r.get("telefono", "")) == phone
+        and str(r.get("tipo", "")).lower() == "egreso"
+        and str(r.get("categoria", "")).lower() == categoria.lower()
+        and str(r.get("fecha", "")) >= desde
+    )
+    pct = (gastado / limite) * 100
+    if pct >= 100:
+        return f"🚨 *Alerta:* Superaste tu límite de *{categoria}* (*${gastado:.2f} / ${limite:.2f}*, {pct:.0f}%)."
+    if pct >= 80:
+        return f"⚠️ *Aviso:* Llevas *{pct:.0f}%* de tu límite en *{categoria}* (*${gastado:.2f} / ${limite:.2f}*)."
+    return ""
+
+
+def list_reminders(phone: str) -> str:
+    rows = ws_reminders.get_all_records()
+    pendientes = [
+        f"• {r.get('detalle', '')} _({r.get('fecha', '')})_"
+        for r in rows
+        if str(r.get("telefono", "")) == phone and str(r.get("estado", "")).lower() == "pendiente"
+    ]
+    if not pendientes:
+        return "No tienes recordatorios pendientes."
+    return "*Tus recordatorios pendientes:*\n" + "\n".join(pendientes[-10:])
 
 
 async def send_whatsapp(to: str, body: str):
@@ -343,4 +461,4 @@ def build_report(phone: str, periodo: str) -> str:
         model=MODEL_NAME,
         contents=[prompt, f"Totales verificados (USD):\n{json.dumps(resumen_exacto, ensure_ascii=False)}"],
     )
-    return resp.text
+    return resp.text + "\n\n_¿Te ayudó Balanz? Invita a un amigo y ambos ganan 1 mes gratis en el Plan Personal._"
