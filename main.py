@@ -203,6 +203,11 @@ async def receive_webhook(request: Request):
             await send_whatsapp(sender, "Usa este formato: *limite Alimentación 200*")
             return {"status": "ok"}
 
+        if cmd in ["recordatorios", "deudas", "pendientes"]:
+            mensaje = list_reminders(sender)
+            await send_whatsapp(sender, mensaje)
+            return {"status": "ok"}
+
         if cmd.startswith(("recordar", "recordatorio")):
             detalle = raw_text.split(" ", 1)[1].strip() if " " in raw_text else ""
             if detalle:
@@ -210,11 +215,6 @@ async def receive_webhook(request: Request):
                 await send_whatsapp(sender, f"Anotado en tus recordatorios: *{detalle}*\n_Escribe *recordatorios* para verlos._")
                 return {"status": "ok"}
             await send_whatsapp(sender, "Ejemplo: *recordar Juan me debe 40 el viernes*")
-            return {"status": "ok"}
-
-        if cmd in ["recordatorios", "deudas", "pendientes"]:
-            mensaje = list_reminders(sender)
-            await send_whatsapp(sender, mensaje)
             return {"status": "ok"}
 
         contents = [EXTRACT_PROMPT, f"Mensaje del usuario: {raw_text}"]
