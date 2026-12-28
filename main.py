@@ -24,7 +24,11 @@ ai = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Conexión a Google Sheets
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-creds = Credentials.from_service_account_file(os.getenv("GOOGLE_CREDS_JSON", "credentials.json"), scopes=SCOPES)
+creds_env = os.getenv("GOOGLE_CREDS_JSON", "").strip()
+if creds_env.startswith("{"):
+    creds = Credentials.from_service_account_info(json.loads(creds_env), scopes=SCOPES)
+else:
+    creds = Credentials.from_service_account_file(creds_env or "credentials.json", scopes=SCOPES)
 gc = gspread.authorize(creds)
 sheet = gc.open_by_key(SHEET_ID)
 ws_tx = sheet.worksheet("Transacciones")
