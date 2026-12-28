@@ -20,6 +20,10 @@ PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID")
 SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
 DEFAULT_VES_RATE = float(os.getenv("DEFAULT_VES_RATE", "52.50"))
 MODEL_NAME = "gemini-3.5-flash-lite"
+BCV_API_URL = "https://ve.dolarapi.com/v1/dolares/oficial"
+
+# Caché diario en memoria para no consultar la API en cada mensaje
+_bcv_cache = {"fecha": None, "tasa": DEFAULT_VES_RATE}
 
 # Cliente Gemini
 ai = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
@@ -36,6 +40,11 @@ gc = gspread.authorize(creds)
 sheet = gc.open_by_key(SHEET_ID)
 ws_tx = sheet.worksheet("Transacciones")
 ws_users = sheet.worksheet("Usuarios")
+
+try:
+    ws_tasas = sheet.worksheet("Tasas")
+except gspread.WorksheetNotFound:
+    ws_tasas = None
 
 EXTRACT_PROMPT = """
 Eres un extractor de datos financieros. Analiza el texto o imagen de un comprobante de pago o factura y devuelve ÚNICAMENTE un JSON válido (sin markdown):
@@ -62,6 +71,37 @@ Usa EXACTAMENTE los totales ya calculados abajo (no vuelvas a sumar ni cambies l
 
 Tono: analítico, objetivo, elegante y motivador. Usa viñetas cortas.
 """
+
+
+async def get_bcv_rate(force_refresh: bool = False) -> float:
+    hoy_str = str(date.today())
+    if not force_refresh and _bcv_cache["fecha"] == hoy_str and _bcv_cache["tasa"] > 0:
+        return _bcv_cache["tasa"]
+
+    tasa = _bcv_cache["tasa"] or DEFAULT_VES_RATE
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.get(BCV_API_URL)
+            res.raise_for_status()
+            data = res.json()
+            valor = data.get("promedio")
+            if valor and float(valor) > 0:
+                tasa = round(float(valor), 4)
+                _bcv_cache["fecha"] = hoy_str
+                _bcv_cache["tasa"] = tasa
+                # Registrar en la pestaña Tasas si existe y no está registrada hoy
+                if ws_tasas is not None:
+                    try:
+                        fechas = ws_tasas.col_values(1)
+                        if hoy_str not in fechas:
+                            ws_tasas.append_row([hoy_str, tasa, ""])
+                    except Exception:
+                        pass
+    except Exception:
+        # Si la API falla temporalmente, mantiene la última tasa conocida o DEFAULT_VES_RATE
+        pass
+
+    return tasa
 
 
 async def send_whatsapp(to: str, body: str):
@@ -102,7 +142,7 @@ def delete_last_transaction(phone: str) -> str:
     for idx in range(len(rows) - 1, -1, -1):
         row = rows[idx]
         if str(row.get("telefono", "")) == phone:
-            sheet_row = idx + 2  # +1 por encabezado, +1 por índice base 1
+            sheet_row = idx + 2
             ws_tx.delete_rows(sheet_row)
             tipo = row.get("tipo", "")
             monto_usd = to_float(row.get("monto_usd"))
@@ -135,12 +175,11 @@ def reset_transactions(phone: str, scope: str) -> str:
             continue
         fecha_row = str(row.get("fecha", ""))
         if desde is None or fecha_row >= desde:
-            filas_a_borrar.append(idx + 2)  # +1 encabezado, +1 índice base 1
+            filas_a_borrar.append(idx + 2)
 
     if not filas_a_borrar:
         return f"No encontré movimientos {etiqueta} para resetear."
 
-    # Borrar de abajo hacia arriba para no mover los índices
     for sheet_row in sorted(filas_a_borrar, reverse=True):
         ws_tx.delete_rows(sheet_row)
 
@@ -180,7 +219,6 @@ def build_report(phone: str, periodo: str) -> str:
     if not filtradas:
         return f"No tienes movimientos registrados para tu balance {periodo} ({desde} a {hoy})."
 
-    # Cálculo exacto en Python
     total_ingresos = 0.0
     total_egresos = 0.0
     gastos_por_categoria = defaultdict(float)
@@ -242,6 +280,11 @@ async def receive_webhook(request: Request):
             await send_whatsapp(sender, f"Perfecto. Tu reporte automático ahora será *{cmd}*.")
             return {"status": "ok"}
 
+        if cmd in ["tasa", "bcv", "dolar", "dólar"]:
+            tasa_actual = await get_bcv_rate(force_refresh=True)
+            await send_whatsapp(sender, f"Tasa oficial BCV del día ({date.today()}): *{tasa_actual:.2f} Bs/USD*")
+            return {"status": "ok"}
+
         if cmd in ["balance", "reporte", "resumen"]:
             reporte = build_report(sender, "semanal")
             await send_whatsapp(sender, reporte)
@@ -281,7 +324,7 @@ async def receive_webhook(request: Request):
     tipo = str(tx["tipo"]).strip().lower()
     monto = float(tx["monto"])
     moneda = str(tx["moneda"]).strip().upper()
-    tasa = DEFAULT_VES_RATE if moneda == "VES" else 1.0
+    tasa = await get_bcv_rate() if moneda == "VES" else 1.0
     monto_usd = round(monto / tasa, 2) if moneda == "VES" else round(monto, 2)
     tx_id = f"tx_{tx['fecha'].replace('-', '')}_{len(ws_tx.get_all_values())}"
 
@@ -291,9 +334,10 @@ async def receive_webhook(request: Request):
     ])
 
     signo = "+" if tipo == "ingreso" else "-"
+    nota_tasa = f" · Tasa BCV: {tasa:.2f}" if moneda == "VES" else ""
     await send_whatsapp(
         sender,
-        f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda})\n"
+        f"Registrado: *{signo}${monto_usd:.2f} USD* ({monto} {moneda}{nota_tasa})\n"
         f"Concepto: {tx['concepto']} · {tx['categoria']}\n"
         f"Método: {tx['metodo_pago']}\n"
         f"_Si te equivocaste, escribe *borrar*._"
